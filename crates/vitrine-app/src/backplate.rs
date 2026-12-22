@@ -8,12 +8,21 @@
 //! backplate per monitor is that live wallpaper: the user's wallpaper, at the
 //! bottom of `Progman`'s children, with the widgets above it.
 
-use vitrine_desktop::dcomp::CompositionSurface;
 use vitrine_desktop::monitors::Monitor;
 use vitrine_desktop::shell::DesktopLayer;
 use vitrine_desktop::window;
 use vitrine_render::backdrop::{MonitorSource, WallpaperImage, place_wallpaper};
+use vitrine_render::compose::WindowVisual;
+use vitrine_render::gpu::Gpu;
 use windows::Win32::Foundation::{GENERIC_READ, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    ID2D1DeviceContext,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
     GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
     WICBitmapInterpolationModeFant, WICBitmapPaletteTypeMedianCut, WICDecodeMetadataCacheOnDemand,
@@ -28,11 +37,12 @@ const CLASS: PCWSTR = w!("VitrineBackplate");
 
 pub struct Backplate {
     hwnd: HWND,
-    _surface: CompositionSurface,
+    visual: WindowVisual,
 }
 
 impl Drop for Backplate {
     fn drop(&mut self) {
+        let _ = self.visual.release();
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
@@ -84,7 +94,8 @@ pub fn create(
     layer: &DesktopLayer,
     monitors: &[Monitor],
     hinst: HINSTANCE,
-    wic: &IWICImagingFactory,
+    gpu: &Gpu,
+    dc: &ID2D1DeviceContext,
 ) -> Vec<Backplate> {
     if let Err(e) = window::register_class(hinst, CLASS, proc) {
         log::error!("backplate class: {e}");
@@ -92,7 +103,7 @@ pub fn create(
     }
     crate::glass::sources(monitors)
         .iter()
-        .filter_map(|src| match one(layer, hinst, wic, src) {
+        .filter_map(|src| match one(layer, hinst, gpu, dc, src) {
             Ok(b) => Some(b),
             Err(e) => {
                 log::error!("backplate for {}: {e}", src.monitor);
@@ -105,11 +116,12 @@ pub fn create(
 fn one(
     layer: &DesktopLayer,
     hinst: HINSTANCE,
-    wic: &IWICImagingFactory,
+    gpu: &Gpu,
+    dc: &ID2D1DeviceContext,
     src: &MonitorSource,
 ) -> Result<Backplate> {
     let (w, h) = (src.rect.w as i32, src.rect.h as i32);
-    let pixels = paint(wic, src, w, h)?;
+    let pixels = paint(&gpu.wic, src, w, h)?;
     let screen = RECT {
         left: src.rect.x as i32,
         top: src.rect.y as i32,
@@ -143,15 +155,10 @@ fn one(
                 )?
             };
         }
-        let surface = CompositionSurface::new(hwnd, w as u32, h as u32)?;
-        surface.upload(&pixels)?;
-        Ok(surface)
+        present(gpu, dc, hwnd, w as u32, h as u32, &pixels)
     })();
     match built {
-        Ok(surface) => Ok(Backplate {
-            hwnd,
-            _surface: surface,
-        }),
+        Ok(visual) => Ok(Backplate { hwnd, visual }),
         Err(e) => {
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -159,6 +166,53 @@ fn one(
             Err(e)
         }
     }
+}
+
+/// Shows `pixels` in the window through the app's own graphics device: one device
+/// per backplate would leak its driver threads each time the monitors change.
+fn present(
+    gpu: &Gpu,
+    dc: &ID2D1DeviceContext,
+    hwnd: HWND,
+    w: u32,
+    h: u32,
+    pixels: &[u32],
+) -> Result<WindowVisual> {
+    assert_eq!(pixels.len(), (w * h) as usize);
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+        colorContext: std::mem::ManuallyDrop::new(None),
+    };
+    let size = D2D_SIZE_U {
+        width: w,
+        height: h,
+    };
+    let mut visual = WindowVisual::new(gpu, hwnd)?;
+    visual.draw(gpu, dc, w, h, |dc, _| unsafe {
+        let bitmap = dc.CreateBitmap(size, Some(pixels.as_ptr().cast()), w * 4, &props)?;
+        let rect = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: w as f32,
+            bottom: h as f32,
+        };
+        dc.DrawBitmap(
+            &bitmap,
+            Some(&rect),
+            1.0,
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            None,
+            None,
+        );
+        Ok(())
+    })?;
+    Ok(visual)
 }
 
 fn opaque(src: &MonitorSource) -> u32 {
@@ -238,7 +292,67 @@ fn blit(dst: &mut [u32], dw: i32, dh: i32, src: &[u32], sw: i32, sh: i32, x: i32
 
 #[cfg(test)]
 mod tests {
-    use super::blit;
+    use super::{Backplate, blit, present};
+    use vitrine_render::gpu::Gpu;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_POPUP};
+    use windows::core::w;
+
+    fn threads() -> usize {
+        let mut e = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut n = 0;
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0).unwrap();
+            let mut more = Thread32First(snap, &mut e).is_ok();
+            while more {
+                n += usize::from(e.th32OwnerProcessID == std::process::id());
+                more = Thread32Next(snap, &mut e).is_ok();
+            }
+            let _ = windows::Win32::Foundation::CloseHandle(snap);
+        }
+        n
+    }
+
+    #[test]
+    fn rebuilding_leaks_no_threads() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let gpu = Gpu::new(true).unwrap();
+        let dc = gpu.new_context().unwrap();
+        let rebuild = || {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    64,
+                    64,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .unwrap();
+            let visual = present(&gpu, &dc, hwnd, 64, 64, &[0; 64 * 64]).unwrap();
+            drop(Backplate { hwnd, visual });
+        };
+        rebuild(); // the driver starts its own threads on first use
+        let before = threads();
+        for _ in 0..8 {
+            rebuild();
+        }
+        // Other tests share the process; a device per backplate adds well over 100.
+        assert!(threads() < before + 30, "{before} -> {}", threads());
+    }
 
     #[test]
     fn blit_clips_every_edge() {

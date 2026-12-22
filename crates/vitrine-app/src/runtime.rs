@@ -672,7 +672,8 @@ impl Runtime {
         {
             // A changed wallpaper shows from the next display change or reattach.
             self.backplates.clear();
-            self.backplates = crate::backplate::create(layer, &monitors, self.hinst, &self.gpu.wic);
+            self.backplates =
+                crate::backplate::create(layer, &monitors, self.hinst, &self.gpu, &self.dc);
         }
         self.monitors = monitors;
         let grid = self.layout.grid;
@@ -1274,6 +1275,7 @@ impl Runtime {
         }
         self.dying.clear();
         self.backdrops.store.clear();
+        self.backplates.clear(); // drawn with the lost device; relayout rebuilds them
         self.gpu = gpu;
         self.dc = dc;
         self.relayout();
